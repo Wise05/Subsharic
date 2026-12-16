@@ -1,8 +1,12 @@
 package com.zevan.soundparty.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,12 +17,23 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDownward
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -35,12 +50,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
@@ -133,6 +150,7 @@ fun PlayerScreen(
     var albumError by remember { mutableStateOf<String?>(null) }
     var isLoadingAlbumTracks by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     fun loadMoreAlbums() {
         if (isLoadingAlbums || !hasMoreAlbums) return
@@ -176,6 +194,7 @@ fun PlayerScreen(
         modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp).testTag("player-screen-list"),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // ── Header ───────────────────────────────────────────────────────────
         item {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -183,15 +202,27 @@ fun PlayerScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    SelectionContainer {
-                        Text("Room ${room.roomId}", style = MaterialTheme.typography.titleLarge)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SelectionContainer {
+                            Text(
+                                room.roomId,
+                                style = MaterialTheme.typography.titleLarge.copy(fontFamily = FontFamily.Monospace)
+                            )
+                        }
+                        IconButton(onClick = {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Room Code", room.roomId))
+                        }) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = "Copy room code", modifier = Modifier.size(18.dp))
+                        }
                     }
-                    Text(if (room.isHost) "You’re the host" else "Listening with the host")
+                    Text(if (room.isHost) "You're the host" else "Listening with the host")
                 }
                 OutlinedButton(onClick = onLeaveRoom) { Text("Leave") }
             }
         }
 
+        // ── Connection status ─────────────────────────────────────────────────
         serverError?.let { error ->
             item { Text(error, color = MaterialTheme.colorScheme.error) }
         }
@@ -212,6 +243,7 @@ fun PlayerScreen(
             )
         }
 
+        // ── Now Playing card ──────────────────────────────────────────────────
         item {
             Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
                 Column(
@@ -265,6 +297,7 @@ fun PlayerScreen(
             }
         }
 
+        // ── Bluetooth latency ─────────────────────────────────────────────────
         item {
             BluetoothLatencyControl(
                 offsetMs = bluetoothOffsetMs,
@@ -273,8 +306,9 @@ fun PlayerScreen(
             )
         }
 
+        // ── Add music ─────────────────────────────────────────────────────────
         item {
-            Text("Add music", style = MaterialTheme.typography.titleLarge)
+            Text("Add Music", style = MaterialTheme.typography.titleLarge)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (browseAlbums) {
                     OutlinedButton(onClick = {
@@ -373,6 +407,7 @@ fun PlayerScreen(
             }
         }
 
+        // ── Queue ─────────────────────────────────────────────────────────────
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Queue", style = MaterialTheme.typography.titleLarge)
@@ -384,9 +419,13 @@ fun PlayerScreen(
 
         items(room.queue, key = { it.queueId }) { entry ->
             val index = room.queue.indexOfFirst { it.queueId == entry.queueId }
+            val isCurrentTrack = entry.track.id == currentTrack?.id
             QueueRow(
                 entry = entry,
+                isCurrentTrack = isCurrentTrack,
                 hostControls = room.isHost,
+                isFirst = index == 0,
+                isLast = index == room.queue.lastIndex,
                 onPlay = { onPlayTrack(entry.track) },
                 onMoveUp = {
                     onReorderQueue(reorderQueue(room.queue, index, index - 1).map { it.queueId })
@@ -452,32 +491,82 @@ private fun AlbumRow(album: MusicAlbum, artworkUrl: String?, onOpen: () -> Unit)
 @Composable
 private fun QueueRow(
     entry: RoomQueueEntry,
+    isCurrentTrack: Boolean,
     hostControls: Boolean,
+    isFirst: Boolean,
+    isLast: Boolean,
     onPlay: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onRemove: () -> Unit
 ) {
-    Card(Modifier.fillMaxWidth()) {
-        Row(
-            Modifier.fillMaxWidth().padding(10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(Modifier.weight(1f)) {
-                Text(entry.track.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(entry.track.artist.orEmpty(), style = MaterialTheme.typography.bodySmall)
-            }
-            if (hostControls) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        OutlinedButton(onClick = onPlay) { Text("Play") }
-                        OutlinedButton(onClick = onMoveUp) { Text("Up") }
-                        OutlinedButton(onClick = onMoveDown) { Text("Down") }
-                    }
-                    OutlinedButton(onClick = onRemove) { Text("Remove") }
+    val borderColor = if (isCurrentTrack) MaterialTheme.colorScheme.primary else Color.Transparent
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(2.dp, borderColor, RoundedCornerShape(12.dp)),
+        colors = if (isCurrentTrack)
+            CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer)
+        else
+            CardDefaults.cardColors()
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+            // Track info row
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (isCurrentTrack) {
+                    Icon(
+                        Icons.Default.PlayArrow,
+                        contentDescription = "Now playing",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
                 }
-            } else {
-                Text("Queued", style = MaterialTheme.typography.bodySmall)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        entry.track.title,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = if (isCurrentTrack) MaterialTheme.typography.bodyLarge
+                        else MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        entry.track.artist.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (!hostControls) {
+                    Text("Queued", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            // Host controls row
+            if (hostControls) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(onClick = onPlay, modifier = Modifier.weight(1f)) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Play")
+                    }
+                    FilledTonalIconButton(onClick = onMoveUp, enabled = !isFirst) {
+                        Icon(Icons.Default.ArrowUpward, contentDescription = "Move up")
+                    }
+                    FilledTonalIconButton(onClick = onMoveDown, enabled = !isLast) {
+                        Icon(Icons.Default.ArrowDownward, contentDescription = "Move down")
+                    }
+                    FilledTonalIconButton(onClick = onRemove) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "Remove from queue",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
             }
         }
     }

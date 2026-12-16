@@ -1,4 +1,21 @@
 import { randomUUID } from 'node:crypto';
+
+/** Generates a short, human-readable 6-character room code (avoids ambiguous chars). */
+function generateRoomCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+/** Generates a unique room code not already in use. */
+function uniqueRoomCode(rooms: Map<string, Room>): string {
+  let code: string;
+  do { code = generateRoomCode(); } while (rooms.has(code));
+  return code;
+}
 import WebSocket from 'ws';
 import type { PlaybackState, QueueEntry } from '../models/Room.ts';
 import type { RoomCommand } from '../models/Messages.ts';
@@ -59,13 +76,31 @@ export class RoomManager {
 
   /** Remove a disconnected socket from its room. */
   disconnect(clientId: string): void {
-    this.leaveRoom(clientId);
+    const roomId = this.roomByClient.get(clientId);
+    if (!roomId) return;
+    const room = this.rooms.get(roomId);
+    this.roomByClient.delete(clientId);
+    if (!room) return;
+    room.members.delete(clientId);
+
+    // Keep the host identity and room state through a transient socket loss. A
+    // reconnect with the same client ID can rejoin and resume host controls.
+    if (room.hostId !== clientId && room.members.size === 0) {
+      this.rooms.delete(room.id);
+      return;
+    }
+    this.broadcast(room, {
+      type: 'MEMBER_LEFT',
+      roomId: room.id,
+      clientId,
+      hostId: room.hostId,
+    });
   }
 
   private createRoom(client: ClientSocket): void {
     this.leaveRoom(client.clientId);
     const room: Room = {
-      id: randomUUID(),
+      id: uniqueRoomCode(this.rooms),
       hostId: client.clientId,
       members: new Map([[client.clientId, { ...client, joinedAt: this.now() }]]),
       state: null,

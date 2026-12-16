@@ -44,8 +44,11 @@ httpServer.on('upgrade', (request, socket, head) => {
   });
 });
 
-websocketServer.on('connection', (websocket) => {
-  const clientId = randomUUID();
+websocketServer.on('connection', (websocket, request) => {
+  const requestedClientId = new URL(request.url ?? '/', 'http://localhost').searchParams.get('clientId');
+  const clientId = requestedClientId && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestedClientId)
+    ? requestedClientId
+    : randomUUID();
   aliveConnections.add(websocket);
   console.log('WebSocket client connected');
 

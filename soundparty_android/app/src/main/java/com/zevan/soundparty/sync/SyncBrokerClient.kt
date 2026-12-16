@@ -1,6 +1,7 @@
 package com.zevan.soundparty.sync
 
 import android.util.Log
+import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
@@ -14,6 +15,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers.IO
 import okhttp3.OkHttpClient
@@ -38,8 +41,15 @@ enum class WebSocketConnectionState {
  */
 class SyncBrokerClient(
     private val wsUrl: String,
+    context: Context? = null,
     private val okHttpClient: OkHttpClient = OkHttpClient()
 ) {
+    private val preferences = context?.applicationContext?.getSharedPreferences("sync_broker", Context.MODE_PRIVATE)
+    private val stableClientId = preferences?.getString("client_id", null)
+        ?: java.util.UUID.randomUUID().toString().also { id -> preferences?.edit()?.putString("client_id", id)?.apply() }
+    @Volatile private var desiredRoomId: String? = preferences?.getString("room_id", null)
+    @Volatile private var explicitlyDisconnected = false
+    private var reconnectJob: Job? = null
     private val gson = Gson()
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -79,14 +89,24 @@ class SyncBrokerClient(
 
         _connectionState.value = WebSocketConnectionState.CONNECTING
 
+        explicitlyDisconnected = false
+        // OkHttp Request URLs use http(s); newWebSocket upgrades that request.
+        val requestBaseUrl = wsUrl
+            .replaceFirst("wss://", "https://")
+            .replaceFirst("ws://", "http://")
+        val socketUrl = requestBaseUrl.toHttpUrl().newBuilder()
+            .addQueryParameter("clientId", stableClientId)
+            .build()
         val request = Request.Builder()
-            .url(wsUrl)
+            .url(socketUrl)
             .build()
 
         webSocket = okHttpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 _connectionState.value = WebSocketConnectionState.CONNECTED
                 _serverError.value = null
+                reconnectJob?.cancel()
+                desiredRoomId?.let { sendCommand("JOIN_ROOM", "roomId" to it) }
                 clockSynchronizer.start(clientScope)
             }
 
@@ -96,6 +116,11 @@ class SyncBrokerClient(
                     when (json.get("type")?.asString) {
                         "ERROR" -> {
                             _serverError.value = json.get("message")?.asString ?: "The broker rejected the request."
+                            if (json.get("code")?.asString == "ROOM_NOT_FOUND") {
+                                desiredRoomId = null
+                                preferences?.edit()?.remove("room_id")?.apply()
+                                _roomState.value = null
+                            }
                             if (json.get("code")?.asString == "AUDIO_PREFETCH_FAILED") {
                                 _playbackPreparation.value = null
                             }
@@ -125,6 +150,8 @@ class SyncBrokerClient(
                             val hostId = json.get("hostId")?.asString ?: return
                             val clientId = json.get("clientId")?.asString ?: return
                             _roomState.value = RoomSessionState(roomId, hostId, clientId)
+                            desiredRoomId = roomId
+                            preferences?.edit()?.putString("room_id", roomId)?.apply()
                         }
                         "ROOM_JOINED" -> {
                             val roomId = json.get("roomId")?.asString ?: return
@@ -137,6 +164,8 @@ class SyncBrokerClient(
                                 playback = json.get("state")?.takeUnless { it.isJsonNull }?.asJsonObject?.let(::parsePlaybackState),
                                 queue = json.getAsJsonArray("queue")?.mapNotNull { runCatching { parseQueueEntry(it.asJsonObject) }.getOrNull() }.orEmpty()
                             )
+                            desiredRoomId = roomId
+                            preferences?.edit()?.putString("room_id", roomId)?.apply()
                         }
                         "STATE_UPDATED" -> {
                             val current = _roomState.value ?: return
@@ -161,7 +190,11 @@ class SyncBrokerClient(
                             _roomState.value = current.copy(hostId = hostId)
                         }
                         "ROOM_LEFT" -> {
-                            if (json.get("roomId")?.asString == _roomState.value?.roomId) _roomState.value = null
+                            if (json.get("roomId")?.asString == _roomState.value?.roomId) {
+                                desiredRoomId = null
+                                preferences?.edit()?.remove("room_id")?.apply()
+                                _roomState.value = null
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -175,29 +208,43 @@ class SyncBrokerClient(
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 _connectionState.value = WebSocketConnectionState.DISCONNECTED
-                _roomState.value = null
                 _playbackPreparation.value = null
                 clockSynchronizer.stop()
+                scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 _connectionState.value = WebSocketConnectionState.ERROR
-                _roomState.value = null
                 _playbackPreparation.value = null
                 _serverError.value = "Broker connection failed: ${t.localizedMessage ?: "unknown network error"}"
                 Log.e("SyncBrokerClient", _serverError.value.orEmpty(), t)
                 clockSynchronizer.stop()
+                scheduleReconnect()
             }
         })
     }
 
     fun disconnect() {
+        explicitlyDisconnected = true
+        reconnectJob?.cancel()
+        reconnectJob = null
         clockSynchronizer.stop()
         webSocket?.close(1000, "Client disconnect")
         webSocket = null
-        _roomState.value = null
         _playbackPreparation.value = null
         _connectionState.value = WebSocketConnectionState.DISCONNECTED
+    }
+
+    private fun scheduleReconnect() {
+        if (explicitlyDisconnected || reconnectJob?.isActive == true) return
+        reconnectJob = clientScope.launch {
+            var delayMs = 1_000L
+            while (!explicitlyDisconnected && _connectionState.value != WebSocketConnectionState.CONNECTED) {
+                delay(delayMs)
+                connect()
+                delayMs = (delayMs * 2).coerceAtMost(30_000L)
+            }
+        }
     }
 
     private fun sendJson(json: JsonObject): Boolean {
